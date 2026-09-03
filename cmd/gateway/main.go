@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -9,6 +8,10 @@ import (
 	"net/url"
 	"os"
 	"strings"
+
+	brokerclient "example.com/ordergateway/internal/broker"
+	"example.com/ordergateway/internal/gateway"
+	"example.com/ordergateway/internal/orders"
 )
 
 type config struct {
@@ -25,16 +28,22 @@ func main() {
 		os.Exit(1)
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-	})
-	mux.HandleFunc("POST /v1/orders", notImplemented)
-	mux.HandleFunc("GET /v1/orders/{id}", notImplemented)
+	store, err := orders.NewFileStore(cfg.DataDir)
+	if err != nil {
+		logger.Error("open order store", "error", err)
+		os.Exit(1)
+	}
+
+	broker, err := brokerclient.NewClient(cfg.BrokerURL)
+	if err != nil {
+		logger.Error("create broker client", "error", err)
+		os.Exit(1)
+	}
+
+	server := gateway.NewServer(store, broker, logger)
 
 	logger.Info("gateway listening", "address", cfg.HTTPAddr, "broker_url", cfg.BrokerURL, "data_dir", cfg.DataDir)
-	if err := http.ListenAndServe(cfg.HTTPAddr, mux); err != nil {
+	if err := http.ListenAndServe(cfg.HTTPAddr, server.Handler()); err != nil {
 		logger.Error("gateway stopped", "error", err)
 		os.Exit(1)
 	}
@@ -81,13 +90,4 @@ func validateHTTPURL(rawURL string) error {
 	}
 
 	return nil
-}
-
-func notImplemented(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusNotImplemented)
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"code":    "not_implemented",
-		"message": "replace the starter handler with your gateway",
-	})
 }
