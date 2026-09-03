@@ -70,10 +70,7 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	var request contract.PlaceOrderRequest
 
 	if err := decodeJSON(r.Body, &request); err != nil {
-		writeJSON(w, http.StatusBadRequest, contract.ErrorResponse{
-			Code:    "invalid_json",
-			Message: err.Error(),
-		})
+		writeError(w, http.StatusBadRequest, "invalid_json", err.Error())
 		return
 	}
 
@@ -242,35 +239,22 @@ func (s *Server) writePlaceOrderError(w http.ResponseWriter, err error) {
 
 	switch {
 	case errors.As(err, &validationErr):
-		writeJSON(w, http.StatusBadRequest, contract.ErrorResponse{Code: validationErr.Code, Message: validationErr.Message})
-	case errors.Is(err, orders.ErrIdempotencyConflict):
-		writeJSON(w, http.StatusConflict, contract.ErrorResponse{
-			Code:    "idempotency_conflict",
-			Message: "client_request_id was already used with different order terms",
-		})
+		writeError(w, http.StatusBadRequest, validationErr.Code, validationErr.Message)
+	case errors.Is(err, orders.ErrIdempotencyConflict), errors.Is(err, orders.ErrDuplicateLogicalOrder):
+		writeError(w, http.StatusConflict, "idempotency_conflict", "client_request_id was already used with different order terms")
 	default:
 		s.logger.Error("place order failed", "error", err)
-		writeJSON(w, http.StatusInternalServerError, contract.ErrorResponse{
-			Code:    "internal_error",
-			Message: "failed to place order",
-		})
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to place order")
 	}
 }
 
 func (s *Server) writeGetOrderError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, orders.ErrNotFound):
-		writeJSON(w, http.StatusNotFound, contract.ErrorResponse{
-			Code:    "not_found",
-			Message: "order not found",
-		})
+		writeError(w, http.StatusNotFound, "not_found", "order not found")
 	default:
 		s.logger.Error("get order failed", "error", err)
-
-		writeJSON(w, http.StatusInternalServerError, contract.ErrorResponse{
-			Code:    "internal_error",
-			Message: "failed to get order",
-		})
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to get order")
 	}
 }
 
@@ -284,7 +268,24 @@ func decodeJSON(body io.ReadCloser, destination any) error {
 		return fmt.Errorf("decode JSON: %w", err)
 	}
 
+	var trailing any
+
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return errors.New("decode JSON: multiple JSON values are not allowed")
+		}
+
+		return fmt.Errorf("decode JSON: %w", err)
+	}
+
 	return nil
+}
+
+func writeError(w http.ResponseWriter, status int, code string, message string) {
+	writeJSON(w, status, contract.ErrorResponse{
+		Code:    code,
+		Message: message,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
