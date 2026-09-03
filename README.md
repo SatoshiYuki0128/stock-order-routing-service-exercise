@@ -94,20 +94,76 @@ its observed calls and unique orders with `GET /__stats`.
 
 ## Submission notes
 
-Complete these sections before returning your project.
-
 ### How to run
 
-<!-- Include anything the reviewer needs to know. -->
+Start the supplied broker simulator:
+
+```bash
+go run ./cmd/broker-sim -addr 127.0.0.1:9091
+```
+
+In another terminal, build and run the gateway:
+
+```bash
+go build -o order-gateway ./cmd/gateway
+GATEWAY_HTTP_ADDR=127.0.0.1:8080 \
+BROKER_URL=http://127.0.0.1:9091 \
+GATEWAY_DATA_DIR=./data \
+./order-gateway
+```
+
+Place an order:
+
+```bash
+curl -i -X POST http://127.0.0.1:8080/v1/orders \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "account_id": "acct_001",
+    "client_request_id": "req-001",
+    "symbol": "2330",
+    "side": "buy",
+    "quantity": "1000"
+  }'
+```
+
+Then fetch it by the returned order `id`:
+
+```bash
+curl -i http://127.0.0.1:8080/v1/orders/{id}
+```
 
 ### What I built
 
-<!-- Briefly describe your service. -->
+The gateway stores orders in `GATEWAY_DATA_DIR/orders.json`. On startup it
+loads that file and rebuilds its in-memory indexes, so order identity, status,
+and idempotency survive process restarts with the same data directory.
+
+Idempotency is keyed by `client_request_id`. An exact retry returns the same
+logical order without resubmitting to the broker. Reusing the same
+`client_request_id` with different order terms returns `409
+idempotency_conflict`.
+
+Broker outcomes are mapped into the customer-facing order state:
+
+- Accepted broker orders become `working`.
+- Broker rejections become `rejected`.
+- If placement times out, the gateway immediately looks up the stable
+  `route_id`; if lookup finds the broker order, the local order is reconciled.
+- If the broker result cannot be confirmed, the local order is kept as
+  `reconcile_required`.
+- `GET /v1/orders/{id}` also attempts broker lookup for `reconcile_required`
+  orders and saves the reconciled result when successful.
+
+All API errors are returned as `contract.ErrorResponse`.
 
 ### Unfinished or simplified
 
-<!-- Note anything you left unfinished or simplified within the time limit. -->
+- There is no background reconciliation worker; reconciliation happens after a
+  placement timeout and opportunistically on `GET` for `reconcile_required`
+  orders.
+- The request model is limited to the exercise flow: symbol `2330`, side `buy`
+  or `sell`, and positive whole-number quantity strings.
 
 ### AI usage
 
-<!-- Briefly state which AI tools you used and what you used them for. -->
+I used Codex to analyze the project, debug, and come up with edge test cases.
