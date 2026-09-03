@@ -20,6 +20,7 @@ import (
 )
 
 type Store interface {
+	Get(string) (orders.Record, error)
 	ResolveRequest(contract.PlaceOrderRequest) (orders.Record, bool, error)
 	Upsert(orders.Record) error
 }
@@ -56,7 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("POST /v1/orders", s.placeOrder)
-	mux.HandleFunc("GET /v1/orders/{id}", notImplemented)
+	mux.HandleFunc("GET /v1/orders/{id}", s.getOrder)
 
 	return mux
 }
@@ -89,6 +90,20 @@ func (s *Server) placeOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, status, order)
+}
+
+func (s *Server) getOrder(w http.ResponseWriter, r *http.Request) {
+	record, err := s.store.Get(r.PathValue("id"))
+	if err != nil {
+		s.writeGetOrderError(w, err)
+		return
+	}
+
+	if record.Order.Status == contract.StatusReconcileRequired {
+		record = s.tryReconcile(r.Context(), record)
+	}
+
+	writeJSON(w, http.StatusOK, record.Order)
 }
 
 func (s *Server) createOrder(ctx context.Context, request contract.PlaceOrderRequest) (contract.Order, bool, error) {
@@ -154,6 +169,22 @@ func (s *Server) createOrder(ctx context.Context, request contract.PlaceOrderReq
 	}
 
 	return record.Order, true, nil
+}
+
+func (s *Server) tryReconcile(ctx context.Context, record orders.Record) orders.Record {
+	brokerOrder, err := s.broker.LookupOrder(ctx, record.RouteID)
+	if err != nil {
+		s.logger.Warn("broker lookup did not reconcile order", "order_id", record.Order.ID, "route_id", record.RouteID, "error", err)
+		return record
+	}
+
+	reconciled := applyBrokerOrder(record, brokerOrder, s.now().UTC())
+	if err := s.store.Upsert(reconciled); err != nil {
+		s.logger.Error("save reconciled order", "order_id", record.Order.ID, "error", err)
+		return record
+	}
+
+	return reconciled
 }
 
 func (s *Server) reconcileAfterPlacementError(ctx context.Context, record orders.Record, placementErr error) orders.Record {
@@ -226,6 +257,23 @@ func (s *Server) writePlaceOrderError(w http.ResponseWriter, err error) {
 	}
 }
 
+func (s *Server) writeGetOrderError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, orders.ErrNotFound):
+		writeJSON(w, http.StatusNotFound, contract.ErrorResponse{
+			Code:    "not_found",
+			Message: "order not found",
+		})
+	default:
+		s.logger.Error("get order failed", "error", err)
+
+		writeJSON(w, http.StatusInternalServerError, contract.ErrorResponse{
+			Code:    "internal_error",
+			Message: "failed to get order",
+		})
+	}
+}
+
 func decodeJSON(body io.ReadCloser, destination any) error {
 	defer body.Close()
 
@@ -243,13 +291,6 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
-}
-
-func notImplemented(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusNotImplemented, contract.ErrorResponse{
-		Code:    "not_implemented",
-		Message: "order lookup is not implemented yet",
-	})
 }
 
 func newOrderID() (string, error) {
