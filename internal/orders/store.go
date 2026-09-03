@@ -13,7 +13,11 @@ import (
 
 const storeFileName = "orders.json"
 
-var ErrNotFound = errors.New("order not found")
+var (
+	ErrNotFound              = errors.New("order not found")
+	ErrIdempotencyConflict   = errors.New("client request id was already used with different order terms")
+	ErrDuplicateLogicalOrder = errors.New("client request id is already linked to another order")
+)
 
 type Record struct {
 	Order   contract.Order             `json:"order"`
@@ -22,9 +26,10 @@ type Record struct {
 }
 
 type FileStore struct {
-	mu     sync.Mutex
-	path   string
-	orders map[string]Record
+	mu                sync.Mutex
+	path              string
+	orders            map[string]Record
+	byClientRequestID map[string]string
 }
 
 type snapshot struct {
@@ -41,8 +46,9 @@ func NewFileStore(dataDir string) (*FileStore, error) {
 	}
 
 	store := &FileStore{
-		path:   filepath.Join(dataDir, storeFileName),
-		orders: make(map[string]Record),
+		path:              filepath.Join(dataDir, storeFileName),
+		orders:            make(map[string]Record),
+		byClientRequestID: make(map[string]string),
 	}
 
 	if err := store.load(); err != nil {
@@ -64,6 +70,44 @@ func (s *FileStore) Get(id string) (Record, error) {
 	return record, nil
 }
 
+func (s *FileStore) FindByClientRequestID(clientRequestID string) (Record, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	orderID, ok := s.byClientRequestID[clientRequestID]
+	if !ok {
+		return Record{}, ErrNotFound
+	}
+
+	record, ok := s.orders[orderID]
+	if !ok {
+		return Record{}, fmt.Errorf("client request index points to missing order %q", orderID)
+	}
+
+	return record, nil
+}
+
+func (s *FileStore) ResolveRequest(request contract.PlaceOrderRequest) (Record, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	orderID, ok := s.byClientRequestID[request.ClientRequestID]
+	if !ok {
+		return Record{}, false, nil
+	}
+
+	record, ok := s.orders[orderID]
+	if !ok {
+		return Record{}, false, fmt.Errorf("client request index points to missing order %q", orderID)
+	}
+
+	if !sameOrderTerms(record.Request, request) {
+		return Record{}, true, ErrIdempotencyConflict
+	}
+
+	return record, true, nil
+}
+
 func (s *FileStore) List() []Record {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -82,10 +126,23 @@ func (s *FileStore) Upsert(record Record) error {
 		return errors.New("order id is required")
 	}
 
+	if record.Request.ClientRequestID == "" {
+		return errors.New("client request id is required")
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if existing, ok := s.orders[record.Order.ID]; ok && !sameOrderTerms(existing.Request, record.Request) {
+		return ErrIdempotencyConflict
+	}
+
+	if existingID, ok := s.byClientRequestID[record.Request.ClientRequestID]; ok && existingID != record.Order.ID {
+		return ErrDuplicateLogicalOrder
+	}
+
 	s.orders[record.Order.ID] = record
+	s.byClientRequestID[record.Request.ClientRequestID] = record.Order.ID
 
 	if err := s.saveLocked(); err != nil {
 		return err
@@ -117,10 +174,32 @@ func (s *FileStore) load() error {
 		if record.Order.ID == "" {
 			return errors.New("decode order store: order id is required")
 		}
+
+		if record.Request.ClientRequestID == "" {
+			return errors.New("decode order store: client request id is required")
+		}
+
+		if existingID, ok := s.byClientRequestID[record.Request.ClientRequestID]; ok && existingID != record.Order.ID {
+			return fmt.Errorf("decode order store: duplicate client request id %q", record.Request.ClientRequestID)
+		}
+
 		s.orders[record.Order.ID] = record
+		s.byClientRequestID[record.Request.ClientRequestID] = record.Order.ID
 	}
 
 	return nil
+}
+
+func RouteIDForOrder(orderID string) string {
+	return "route_" + orderID
+}
+
+func sameOrderTerms(a, b contract.PlaceOrderRequest) bool {
+	return a.AccountID == b.AccountID &&
+		a.ClientRequestID == b.ClientRequestID &&
+		a.Symbol == b.Symbol &&
+		a.Side == b.Side &&
+		a.Quantity == b.Quantity
 }
 
 func (s *FileStore) saveLocked() error {
